@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <title>Go/No-Go Task</title>
+    <style>
+        body {
+            background-color: #000;
+            color: #FFF;
+            font-family: Arial, sans-serif;
+            text-align: center;
+            margin: 0;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+        }
+        #container {
+            font-size: 48px;
+        }
+        #message {
+            margin-top: 20px;
+            font-size: 24px;
+        }
+        #control {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            text-align: left;
+            font-size: 14px;
+        }
+        button {
+            font-size: 16px;
+            padding: 8px 16px;
+            margin: 5px;
+        }
+        #download-link {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+<div id="control">
+    <div><strong>Go/No-Go Task</strong></div>
+    <button id="start-practice">開始練習 (15 trials)</button>
+    <button id="start-test" disabled>開始正式測試 (150 trials)</button>
+    <a id="download-link">下載結果 (CSV)</a>
+</div>
+
+<div id="container">請按「開始練習」</div>
+<div id="message"></div>
+
+<script>
+/* ======================= 參數設定 ======================= */
+const PRACTICE_TRIALS = 15;
+const TEST_TRIALS = 150;
+
+const FIXATION_DURATION = 2000; // '+' 或回饋顯示 2s
+const STIM_DURATION = 1500;     // 最大反應時間窗口 1.5s
+
+/* 機率設定：X 20%，A+B 80% (平均各 40%) */
+function sampleStimulus() {
+    const r = Math.random();
+    if (r < 0.4) return 'A';
+    if (r < 0.8) return 'B';
+    return 'X';
+}
+
+/* ======================= 狀態變數 ======================= */
+let currentPhase = null;          // "practice" 或 "test"
+let trialIndex = 0;
+let totalTrialsThisPhase = 0;
+let stimulusOnsetTime = null;     // 刺激出現時間 (ms)
+let responseRecorded = false;     // 是否已記錄反應 (在一次 trial 內)
+let currentStimulus = null;
+let waitingForResponse = false;
+let trialTimeoutHandle = null;
+let itiTimeoutHandle = null;
+let feedbackTimeoutHandle = null;
+
+let dataLog = []; // 儲存所有 trial 資料的陣列
+
+/* ======================= DOM 元素 ======================= */
+const container = document.getElementById('container');
+const message = document.getElementById('message');
+const startPracticeBtn = document.getElementById('start-practice');
+const startTestBtn = document.getElementById('start-test');
+const downloadLink = document.getElementById('download-link');
+
+/* ======================= 事件監聽 ======================= */
+startPracticeBtn.addEventListener('click', () => {
+    resetState();
+    currentPhase = 'practice';
+    totalTrialsThisPhase = PRACTICE_TRIALS;
+    startPracticeBtn.disabled = true;
+    startTestBtn.disabled = true;
+    downloadLink.style.display = 'none';
+    container.textContent = '+';
+    message.textContent = '練習即將開始，請專注螢幕中央。';
+    setTimeout(() => {
+        trialIndex = 0;
+        runNextTrial();
+    }, 1000);
+});
+
+startTestBtn.addEventListener('click', () => {
+    resetState();
+    currentPhase = 'test';
+    totalTrialsThisPhase = TEST_TRIALS;
+    startPracticeBtn.disabled = true;
+    startTestBtn.disabled = true;
+    downloadLink.style.display = 'none';
+    // 測試開始前給一個準備用的 '+'
+    container.textContent = '+';
+    message.textContent = '正式測試即將開始，請專注螢幕中央。';
+    setTimeout(() => {
+        trialIndex = 0;
+        runNextTrial();
+    }, 1000);
+});
+
+/* 鍵盤反應 */
+window.addEventListener('keydown', (e) => {
+    const key = e.key.toUpperCase();
+    if (!['A', 'B', 'X'].includes(key)) return;
+    handleKeyPress(key);
+});
+
+/* ======================= 核心流程 ======================= */
+
+function resetState() {
+    trialIndex = 0;
+    stimulusOnsetTime = null;
+    responseRecorded = false;
+    currentStimulus = null;
+    waitingForResponse = false;
+
+    clearTimeout(trialTimeoutHandle);
+    clearTimeout(itiTimeoutHandle);
+    clearTimeout(feedbackTimeoutHandle);
+}
+
+/* 執行一個 trial */
+function runNextTrial() {
+    if (trialIndex >= totalTrialsThisPhase) {
+        endPhase();
+        return;
+    }
+
+    trialIndex++;
+    responseRecorded = false;
+    waitingForResponse = false;
+    currentStimulus = sampleStimulus();
+    message.textContent = '';
+
+    if (currentPhase === 'practice') {
+        // 練習階段：每個 trial 前固定顯示 '+' 2s
+        container.textContent = '+';
+        setTimeout(() => {
+            showStimulus();
+        }, FIXATION_DURATION);
+    } else if (currentPhase === 'test') {
+        // 測試階段：不再在每個 trial 前加額外的固定 2s '+'；
+        // 下一 trial 的字母在上一 trial 的 '+' 結束後立即出現
+        showStimulus();
+    }
+}
+
+function showStimulus() {
+    container.textContent = currentStimulus;
+    stimulusOnsetTime = performance.now();
+    waitingForResponse = true;
+
+    /* 在 1.5 秒後結束反應窗口（若其間未按鍵） */
+    trialTimeoutHandle = setTimeout(() => {
+        endStimulusWindow();
+    }, STIM_DURATION);
+}
+
+/* 處理按鍵 */
+function handleKeyPress(key) {
+    // ======================== TEST 中 >1.5s 的晚反應 ========================
+    if (!waitingForResponse) {
+        if (currentPhase === 'test' && currentStimulus !== null && !responseRecorded) {
+            const now = performance.now();
+            const rt = now - stimulusOnsetTime; // 這裡會 > STIM_DURATION
+            logResponse(key, rt, false, 'late'); // 晚反應一律記錯誤
+            responseRecorded = true;
+        }
+        return;
+    }
+
+    // ======================== 反應在 1.5s 內 ========================
+    if (responseRecorded) return; // 一個 trial 只記錄第一次反應
+
+    const now = performance.now();
+    const rt = now - stimulusOnsetTime; // ms
+    const isCorrect = judgeResponse(currentStimulus, key, rt, true);
+    logResponse(key, rt, isCorrect, 'within-window');
+    responseRecorded = true;
+
+    if (currentPhase === 'practice') {
+        // practice：照原本流程，1.5s 內按鍵後仍維持刺激到 1.5s 結束，然後回饋
+        showFeedback(isCorrect, rt, key);
+    } else if (currentPhase === 'test') {
+        // ======== 測試階段：按鍵後立即結束字母顯示，顯示 "+" 2 秒，再進下一 trial ========
+        waitingForResponse = false;
+        clearTimeout(trialTimeoutHandle); // 取消原本 1.5s 的 timeout
+        endStimulusAndShowFixationTest();
+    }
+}
+
+/* 在 1.5s 反應窗口結束後（未按鍵時）處理 */
+function endStimulusWindow() {
+    waitingForResponse = false;
+
+    if (currentPhase === 'practice') {
+        // practice：若 A/B 沒按，算「太慢」，且給回饋
+        if (!responseRecorded) {
+            const isGo = (currentStimulus === 'A' || currentStimulus === 'B');
+            let isCorrect = false;
+            let rt = null;
+
+            if (currentStimulus === 'X') {
+                // X：不按為正確
+                isCorrect = true;
+            } else if (isGo) {
+                // A/B：不按為「太慢」
+                isCorrect = false;
+            }
+
+            logResponse(null, rt, isCorrect, 'no-response');
+            responseRecorded = true;
+            showFeedback(isCorrect, rt, null, isGo && !isCorrect);
+        }
+        // practice：顯示回饋 2 秒後進下一 trial（showFeedback 已負責）
+
+    } else if (currentPhase === 'test') {
+        // test：1.5 秒內若沒反應，視為：
+        //  - X：正確 no-go
+        //  - A/B：錯誤遺漏
+        if (!responseRecorded) {
+            let isCorrect = (currentStimulus === 'X');
+            let rt = null;
+            logResponse(null, rt, isCorrect, 'no-response');
+            responseRecorded = true;
+        }
+        // 無論正確與否，結束刺激，顯示 "+" 2 秒並進下一 trial
+        endStimulusAndShowFixationTest();
+    }
+}
+
+/* 測試階段：結束刺激後顯示 "+" 2 秒，再進下一 trial */
+/* 這裡保證兩個字母之間的間隔 = (實際刺激持續時間 = RT 或 1.5s) + 2s */
+function endStimulusAndShowFixationTest() {
+    container.textContent = '+';
+    itiTimeoutHandle = setTimeout(() => {
+        runNextTrial();
+    }, FIXATION_DURATION); // "+" 固定 2 秒
+}
+
+/* 判斷反應是否正確（只在 1.5 秒內按鍵時使用） */
+function judgeResponse(stimulus, key, rt, withinWindow) {
+    if (!withinWindow) {
+        return false;
+    }
+    if (stimulus === 'A' && key === 'A') return true;
+    if (stimulus === 'B' && key === 'B') return true;
+    if (stimulus === 'X' && key) return false; // X 按任何鍵都錯
+    return false;
+}
+
+/* 顯示回饋（只在 practice 用） */
+function showFeedback(isCorrect, rt, keyPressed, isTooSlow = false) {
+    if (isTooSlow) {
+        container.textContent = '太慢！';
+    } else {
+        container.textContent = isCorrect ? '正確！' : '錯誤！';
+    }
+
+    feedbackTimeoutHandle = setTimeout(() => {
+        container.textContent = '';
+        message.textContent = '';
+        // 練習：回饋結束後立即開始下一 trial（下一 trial 自己會先顯示 2s "+"）
+        runNextTrial();
+    }, FIXATION_DURATION); // 回饋顯示 2 秒
+}
+
+/* 記錄 trial 資料 */
+function logResponse(keyPressed, rt, isCorrect, responseType) {
+    // responseType: 'within-window', 'no-response', 'late'
+    const isNoGo = (currentStimulus === 'X');
+    const isCommissionErrorOnX = isNoGo && keyPressed !== null; // X 出現仍按鍵
+
+    dataLog.push({
+        phase: currentPhase,
+        trial: trialIndex,
+        stimulus: currentStimulus,
+        isNoGo: isNoGo ? 1 : 0,
+        keyPressed: keyPressed || '',
+        isCorrect: isCorrect ? 1 : 0,
+        rt_ms: rt !== null ? Math.round(rt) : '',
+        responseType: responseType,
+        isXCommissionError: isCommissionErrorOnX ? 1 : 0
+    });
+}
+
+/* 一個階段結束 */
+function endPhase() {
+    container.textContent = '';
+    if (currentPhase === 'practice') {
+        message.textContent = '練習結束，請按「開始正式測試」。';
+        startTestBtn.disabled = false;
+        startPracticeBtn.disabled = false;
+    } else if (currentPhase === 'test') {
+        message.textContent = '正式測試結束，感謝參與！請下載結果。';
+        startPracticeBtn.disabled = false;
+        startTestBtn.disabled = false;
+        showDownloadLink();
+    }
+}
+
+/* 產生 CSV 並提供下載 */
+function showDownloadLink() {
+    const header = [
+        'phase',
+        'trial',
+        'stimulus',
+        'isNoGo',
+        'keyPressed',
+        'isCorrect',
+        'rt_ms',
+        'responseType',
+        'isXCommissionError'
+    ];
+
+    const rows = [header.join(',')];
+
+    dataLog.forEach(row => {
+        const line = [
+            row.phase,
+            row.trial,
+            row.stimulus,
+            row.isNoGo,
+            row.keyPressed,
+            row.isCorrect,
+            row.rt_ms,
+            row.responseType,
+            row.isXCommissionError
+        ].join(',');
+        rows.push(line);
+    });
+
+    const csvContent = rows.join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+
+    downloadLink.href = url;
+    downloadLink.download = 'go_nogo_results.csv';
+    downloadLink.style.display = 'inline-block';
+    downloadLink.textContent = '下載結果 (CSV)';
+}
+
+</script>
+</body>
+</html>
